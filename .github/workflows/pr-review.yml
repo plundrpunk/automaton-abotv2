@@ -1,0 +1,126 @@
+name: PR Review (PR-Agent)
+
+# Comment-only AI review on ready, same-repo PRs. The model is a hosted open-weight model on
+# OpenRouter, billed to a dedicated, capped key stored as the OPENROUTER_KEY Actions secret.
+# PR text and code are untrusted model input: this job checks nothing out, runs nothing from the
+# PR, cannot push, label, approve or merge, and only posts comments. The file-check shell step
+# reads the PR's file list from the API and counts it inside jq; no filename ever reaches the shell.
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-agent:
+    # Ready, same-repo PRs only (fork PRs never get the secret), and no bot-authored PRs.
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check PR-Agent configuration
+        id: config
+        env:
+          OPENROUTER_KEY: ${{ secrets.OPENROUTER_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${OPENROUTER_KEY:-}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            message="PR-Agent review skipped: OPENROUTER_KEY repository secret is not configured yet."
+            echo "$message"
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Check for a reviewable diff
+        # PR-Agent drops lockfiles, minified and binary files from the diff. When a PR changes
+        # nothing else (a lockfile-only dependency bump), /review has an empty diff, records
+        # "No PR diff fits the /review request" and fails the job without calling the model.
+        # That is nothing to review, not a broken reviewer, so skip the review step instead.
+        # The filter mirrors is_valid_file() in pr-agent 0.48.0 (pr_agent/algo/language_handler.py
+        # and [bad_extensions] default in settings/language_extensions.toml).
+        # Filter checked against image sha256:80edef71baa3df28c129d858d4b53784abfc14704c235efb32b6c461d5399a6d
+        id: diff
+        if: steps.config.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEWABLE_FILTER: |
+            [ "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "composer.lock", "Gemfile.lock",
+              "poetry.lock", "go.sum", ".terraform.lock.hcl", "uv.lock", "Cargo.lock",
+              "Pipfile.lock", "mix.lock", "pubspec.lock", "bun.lockb" ] as $generated
+            | [ ".min.js", ".min.css", ".js.map", ".ts.map", ".css.map" ] as $generated_suffixes
+            | [ "app", "bin", "bmp", "bz2", "class", "csv", "dat", "db", "dll", "dylib", "egg",
+                "eot", "exe", "gif", "gitignore", "glif", "gradle", "gz", "ico", "jar", "jpeg",
+                "jpg", "lo", "lock", "log", "mp3", "mp4", "nar", "o", "ogg", "otf", "p", "pdf",
+                "png", "pickle", "pkl", "pyc", "pyd", "pyo", "rkt", "so", "ss", "svg", "tar",
+                "tgz", "tsv", "ttf", "war", "webm", "woff", "woff2", "xz", "zip", "zst", "snap",
+                "lockb" ] as $bad_extensions
+            | .[]
+            | .filename as $name
+            | ($name | gsub("\\\\"; "/") | split("/") | last) as $base
+            | ($name | split(".") | last | ascii_downcase) as $extension
+            | select(
+                (any($generated[]; . == $base) | not)
+                and (any($generated_suffixes[]; . as $suffix | $name | endswith($suffix)) | not)
+                and (any($bad_extensions[]; . == $extension) | not)
+              )
+            | 1
+        run: |
+          set -euo pipefail
+          reviewable=$(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
+              --jq "$REVIEWABLE_FILTER" | wc -l | tr -d '[:space:]'
+          )
+          # Only a literal 0 may skip the review; anything that is not a count fails the step.
+          case "$reviewable" in
+            ''|*[!0-9]*) echo "Unexpected reviewable file count: '${reviewable}'" >&2; exit 1 ;;
+          esac
+          if [ "$reviewable" -gt 0 ]; then
+            echo "reviewable=true" >> "$GITHUB_OUTPUT"
+            echo "PR-Agent can review ${reviewable} changed file(s)."
+          else
+            echo "reviewable=false" >> "$GITHUB_OUTPUT"
+            message="PR-Agent review skipped: this PR changes only files PR-Agent leaves out of the diff (lockfiles, minified or binary files)."
+            echo "$message"
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: PR-Agent review
+        if: steps.config.outputs.configured == 'true' && steps.diff.outputs.reviewable == 'true'
+        # pragent/pr-agent 0.48.0-github_action, pinned by digest.
+        uses: docker://pragent/pr-agent@sha256:80edef71baa3df28c129d858d4b53784abfc14704c235efb32b6c461d5399a6d
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENROUTER.KEY: ${{ secrets.OPENROUTER_KEY }}
+          config.model: "openrouter/deepseek/deepseek-v4.1-flash"
+          config.fallback_models: '[]'
+          config.custom_model_max_tokens: "64000"
+          # DeepSeek v4.1 Flash reasons before answering. Unbounded, it spent the whole output
+          # budget thinking and returned nothing; a 4000-token reasoning cap still left the
+          # larger /review call empty at the length limit. A comment-only reviewer does not need
+          # thinking, so "none" sends reasoning.enabled=false. max_tokens caps each completion.
+          openrouter.reasoning_effort: "none"
+          openrouter.max_tokens: "16000"
+          config.publish_output_progress: "false"
+          github_action_config.auto_review: "true"
+          github_action_config.auto_improve: "true"
+          github_action_config.auto_describe: "false"
+          # PR-Agent skips synchronize unless the push trigger is on. Pushes run /review only
+          # (one paid call); /describe is left out so it never rewrites the PR body.
+          github_action_config.handle_push_trigger: "true"
+          github_action_config.push_commands: "/review"
+          pr_description.publish_labels: "false"
+          pr_reviewer.enable_review_labels_security: "false"
+          pr_reviewer.enable_review_labels_effort: "false"
