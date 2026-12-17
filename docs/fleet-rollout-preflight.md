@@ -14,7 +14,7 @@ authorized rollout session.
 - Merge and freshly fetched `origin/master`:
   `006f8e981bb98cdd11256d15d9bcce761d994843`.
   PR head: `3f2bb3dbe771f461ba3abab6a4c8f6aaa727e350`.
-  GitHub reports fmt, clippy, test and pr-merge-gate successful on the PR head;
+  GitHub reports fmt, clippy, and test successful on the PR head;
   this is not a Docker build or production-health receipt.
 - Requested checkout:
   `/Users/drfoundryos/Documents/DevFolder/automaton-abotv2`, branch
